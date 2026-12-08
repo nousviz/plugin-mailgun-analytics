@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.1.1] — The Overview, Suppressions and Domains tabs show
+
+### Fixed
+
+- The plugin now shows its **Overview**, **Suppressions** and **Domains**
+  tabs. Version 0.1.0 declared one navigation entry, so NousViz showed only
+  the Data guide and Settings tabs, and the three pages opened only by
+  typing their address. In the sidebar, Suppressions and Domains are under
+  Mailgun Analytics → Dashboards.
+
 ## [0.1.0] — Mailgun sending metrics and suppression lists
 
 ### Added

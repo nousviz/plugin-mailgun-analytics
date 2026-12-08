@@ -149,6 +149,52 @@ On an install (the owner, after installing v0.1.0):
 
 **CHANGELOG stub.** See `CHANGELOG.md` "[0.1.0]".
 
+### v0.1.1: the Overview, Suppressions and Domains tabs show
+
+**Ticket.** The owner asked on 2026-12-08 for this fix before the plugin's
+nousviz.com page goes up. v0.1.0 declares one navigation entry,
+`/plugin/mailgun-analytics`.
+- **Why it hides the pages.** NousViz (core v1.2.0) builds a plugin's tab
+  bar only from navigation entries with a segment after the slug
+  (`apps/web/src/pages/PluginPage.tsx:724-730`). So the plugin shows only the
+  Data guide and Settings tabs, which core adds itself (`:745-749`,
+  `:764-771`). After setup it lands on Data guide, and Overview, Suppressions
+  and Domains open only by typing their address.
+- **The icon.** `icon: Mail` is not in the sidebar's icon list
+  (`apps/web/src/components/layout/Sidebar.tsx:48-62`), so v0.1.0's single
+  sidebar link shows a puzzle piece (`:280`). The new entries use names from
+  that list; only the minimised sidebar shows them. The expanded group's
+  header uses the top-level `icon: mail` (`:263`), also not in the list.
+  That is left as it is, as in the other plugins (`wallet`, `calendar`).
+
+**Plan.**
+1. `navigation:` gets one entry per dashboard: Overview
+   (`/plugin/mailgun-analytics/overview`, LayoutDashboard), Suppressions
+   (`/suppressions`, ShieldAlert), Domains (`/domains`, Globe). The icons
+   come from the sidebar's list.
+2. `version: 0.1.1`, with a CHANGELOG entry. No change to code, dashboards,
+   widgets or migrations.
+
+**Test plan.**
+
+Before tagging:
+- [x] Rendered headless with core v1.2.0's web app and this manifest: the
+      plugin lands on Overview and the tab bar reads Overview, Suppressions,
+      Domains, Data guide, Settings. Each of the three tabs opens its page.
+      The sidebar group lists Overview, then Suppressions and Domains under
+      Dashboards. With v0.1.0's manifest the same check landed on Data guide.
+- [x] `validate-manifest.py`, `smoke-test.sh` and `preflight.sh` pass, and
+      so do `tests/test_sync.py`'s checks that need no database.
+- [ ] `git ls-remote --tags origin` shows v0.1.1.
+
+On an install (the owner, after clicking Update):
+- [ ] The plugin shows v0.1.1, and the health check reports 0.1.1.
+- [ ] Once setup is done the plugin opens on Overview. The Suppressions and
+      Domains tabs open their pages.
+- [ ] No "failed to load" banner and no browser console errors.
+
+**CHANGELOG stub.** See `CHANGELOG.md` "[0.1.1]".
+
 ---
 
 <!--

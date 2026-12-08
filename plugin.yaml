@@ -7,7 +7,7 @@
 
 name: mailgun-analytics
 display_name: Mailgun Analytics
-version: 0.1.0
+version: 0.1.1
 description: >
   Mailgun sending figures in NousViz: accepted, delivered, opened, clicked,
   failed, complained and unsubscribed per day for every sending domain, split
@@ -202,10 +202,19 @@ datasets:
       JSONB). Plugin internals, not for analysis.
 
 
+# One entry per dashboard: NousViz builds the plugin's tab bar from entries
+# with a segment after the slug, and a bare /plugin/mailgun-analytics entry
+# shows no tabs (v0.1.0's bug). Icons must be in the sidebar's icon list.
 navigation:
-  - label: Mailgun Analytics
-    path: /plugin/mailgun-analytics
-    icon: Mail
+  - label: Overview
+    path: /plugin/mailgun-analytics/overview
+    icon: LayoutDashboard
+  - label: Suppressions
+    path: /plugin/mailgun-analytics/suppressions
+    icon: ShieldAlert
+  - label: Domains
+    path: /plugin/mailgun-analytics/domains
+    icon: Globe
 
 
 dashboards:
