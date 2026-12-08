@@ -1,0 +1,11 @@
+# dashboards/suppressions.yaml — the bounce, complaint and unsubscribe lists.
+
+title: Mailgun Suppressions
+db_engine: postgres
+refresh_seconds: 300
+
+panels:
+  - id: suppressions
+    type: custom
+    component: MailgunSuppressions
+    config: {}

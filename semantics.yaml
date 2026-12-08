@@ -1,0 +1,100 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# semantics.yaml — what mailgun-analytics' data MEANS.
+#
+# plugin.yaml `datasets:` carries the table-level story; this file goes one
+# level down: every column, every rate, and what an agent must not do.
+# No real domains, addresses or figures in this file.
+# ─────────────────────────────────────────────────────────────────────────────
+
+columns:
+  domain: >-
+    The Mailgun sending domain, lower case (e.g. "mg.example.com"). Joins to
+    mg_domains.domain. Filter mg_domains.enabled when aggregating.
+  date: >-
+    The UTC day the events happened, as Mailgun reports it. Not the day the
+    message was sent: an open three days after a send counts on the day of
+    the open. The most recent 7 days are re-fetched and still rise.
+  accepted: >-
+    Outgoing messages Mailgun accepted for sending (accepted_outgoing_count).
+    The denominator for delivered and failed rates. Additive.
+  delivered: >-
+    Messages a receiving server accepted (delivered_count). Not proof of
+    reaching the inbox. Additive.
+  opened: >-
+    Open events, repeats included (opened_count). Counted when images load,
+    so mail apps that pre-load images inflate it and blocked images hide it.
+  unique_opened: >-
+    Recipients who opened at least once (unique_opened_count). Use this for
+    open rate. Unique within Mailgun's day, so summing days can count one
+    recipient more than once.
+  clicked: Click events on tracked links, repeats included (clicked_count).
+  unique_clicked: >-
+    Recipients who clicked at least once (unique_clicked_count). Use this
+    for click rate. Same caveat as unique_opened when summing days.
+  unsubscribed: Recipients who used the unsubscribe link (unsubscribed_count).
+  complained: >-
+    Recipients who marked a message as spam, as reported back by mailbox
+    providers (complained_count). Not every provider reports.
+  permanent_failed: >-
+    Messages that will not be retried (permanent_failed_count): hard
+    bounces, addresses already suppressed, rejections.
+  temporary_failed: >-
+    Delivery attempts that failed and were retried (temporary_failed_count).
+    One message can add several; many end up delivered.
+  bounced: >-
+    Mailgun's bounced_count for the day. NULL when Mailgun did not give it
+    for this account: NULL is "unknown", never zero.
+  hard_bounces: Mailgun's hard_bounces_count. NULL means unknown.
+  soft_bounces: Mailgun's soft_bounces_count. NULL means unknown.
+  failed: Mailgun's failed_count (permanent and temporary). NULL means unknown.
+  extra: >-
+    Other counts from the same query, by name (sent, processed,
+    accepted_incoming, stored, suppressed_bounces, delayed_bounce).
+  synced_at: When this row was last written by a sync. Not a data date.
+
+tables:
+  mg_domains:
+    columns:
+      state: Mailgun's state for the domain (active, unverified, disabled).
+      domain_type: custom, or sandbox for Mailgun's built-in test domain.
+      is_disabled: Mailgun has disabled sending for the domain.
+      mailgun_created: When the domain was created at Mailgun.
+      enabled: >-
+        The operator's switch. Off: not fetched and left out of every figure
+        on the pages. Sandbox domains start off.
+      gone: The domain is no longer in the Mailgun account; its history stays.
+      seen_at: Last time a sync saw the domain in the account.
+  mg_breakdown_daily:
+    columns:
+      dimension: >-
+        Which split this row belongs to: 'tag', 'recipient_provider' or
+        'country'. Filter to exactly one before summing.
+      value: >-
+        The tag, the provider (e.g. the mailbox company) or the lower-case
+        country code. '(none)' when Mailgun gave an empty value.
+  mg_suppressions:
+    columns:
+      kind: bounce, complaint or unsubscribe.
+      address: The suppressed recipient's email address, lower case. Personal data.
+      code: Bounces only. The SMTP status code the receiving server gave.
+      error: Bounces only. The receiving server's own words.
+      tags: Unsubscribes only. The tags unsubscribed from; '*' means everything.
+      suppressed_at: When Mailgun added the address to the list.
+      first_seen: When a sync first saw the address on the list.
+      seen_at: The last sync that saw it. Rows not seen are deleted.
+
+metrics:
+  delivered_rate: { formula: "SUM(delivered) / SUM(accepted)", note: "Ratio of sums over the rows in view." }
+  open_rate: { formula: "SUM(unique_opened) / SUM(delivered)", note: "Inflated by image pre-loading; compare trends, not absolutes." }
+  click_rate: { formula: "SUM(unique_clicked) / SUM(delivered)" }
+  click_to_open_rate: { formula: "SUM(unique_clicked) / SUM(unique_opened)" }
+  permanent_fail_rate: { formula: "SUM(permanent_failed) / SUM(accepted)" }
+  complaint_rate: { formula: "SUM(complained) / SUM(delivered)", note: "Mailbox providers start filtering well below 1%." }
+  unsubscribe_rate: { formula: "SUM(unsubscribed) / SUM(delivered)" }
+
+rules:
+  - Never average a rate across rows; always divide sums.
+  - Never add mg_breakdown_daily rows of different dimensions together.
+  - A day with no row is "no figures from Mailgun", not zero sending.
+  - mg_suppressions is a current list, not an event log; an address removed at Mailgun disappears.
+  - Do not show mg_suppressions.address outside this install; it is recipients' personal data.
