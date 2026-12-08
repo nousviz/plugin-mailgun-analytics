@@ -1,187 +1,136 @@
 """
-src/mailgun_analytics_sync.py — Sync script for mailgun-analytics.
+src/mailgun_analytics_sync.py — the sync (every 6 hours and on Run sync).
 
-Subclasses BaseSyncScript so every invocation gets a job_runs row,
-heartbeat support, and cancel-check support automatically.
+For each switched-on domain: daily figures, the breakdowns, then the three
+suppression lists. One domain failing does not stop the others; a rejected
+key stops the run at once.
 
-The filename is slug-prefixed (`mailgun_analytics_sync.py`, not bare
-`sync.py`) so it can't collide with a sibling plugin's `sync.py`
-via Python's sys.modules cache. See appendix-gotchas.md G-1.
-
-Reference: docs/06-sync-and-jobs.md
+Reference: nousviz-plugin-authoring docs/06-sync-and-jobs.md
 """
 
 from __future__ import annotations
 
+import datetime as dt
+import sys
+from pathlib import Path
 from typing import Any
 
-# SDK imports — never import from apps.* (those are core internals).
-# nousviz_sdk is the stable plugin contract.
-#
-# BaseSyncScript lives at nousviz_sdk.sync — it's not re-exported from the
-# package root. Import it from the submodule. Everything else comes from the
-# package root.
-#
-# Imports are bare on purpose. NEVER wrap SDK imports in try/except ImportError:
-# the plugin loader surfaces import failures in /system/logs?source=plugin_loader
-# with a useful stack. A defensive guard here would silently demote a hard
-# failure into a None-shaped runtime crash later. See docs/02-plugin-contract.md
-# "Validator" notes and docs/07-shipping-and-operator-flow.md "Plugin failed to
-# load".
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from nousviz_sdk.sync import BaseSyncScript
-from nousviz_sdk.jobs import heartbeat, check_cancelled
-from nousviz_sdk import (
-    get_pg_conn,
-    get_credential,
-    get_connection_field,
-    log_event,
-)
+from nousviz_sdk.jobs import check_cancelled, heartbeat
+from nousviz_sdk import log_event
+
+from mailgun_analytics_client import CORE_METRICS, EXTRA_METRICS, MailgunClient, MailgunError, MailgunRefused
+import mailgun_analytics_store as store
+
+PLUGIN_SLUG = store.PLUGIN_SLUG
+CHUNK_DAYS = 31
 
 
-PLUGIN_SLUG = "mailgun-analytics"
-DEFAULT_BASE_URL = "https://api.example.com"
+def window(today: dt.date, latest: dt.date | None, backfill_days: int, lookback_days: int) -> tuple[dt.date, dt.date]:
+    """The days to fetch. First run: the backfill. Later: from the newest
+    stored day less the lookback, never further back than Mailgun keeps."""
+    floor = today - dt.timedelta(days=store.MAX_BACKFILL_DAYS)
+    if latest is None:
+        start = today - dt.timedelta(days=backfill_days - 1)
+    else:
+        start = min(latest, today) - dt.timedelta(days=lookback_days)
+    return max(start, floor), today
 
 
-class ExamplePluginSync(BaseSyncScript):
-    """One run = one full refresh of mail_items.
+def chunks(start: dt.date, end: dt.date, size: int = CHUNK_DAYS):
+    day = start
+    while day <= end:
+        last = min(day + dt.timedelta(days=size - 1), end)
+        yield day, last
+        day = last + dt.timedelta(days=1)
 
-    A real plugin would fetch from an external API. This skeleton just
-    upserts a fixed set of demo rows so the dashboard has something to
-    show after first install. Replace `_fetch_items` with your real
-    fetch logic.
-    """
 
+def core_of(metrics: dict[str, Any]) -> dict[str, int]:
+    return {col: int(metrics.get(name) or 0) for name, col in CORE_METRICS.items()}
+
+
+class MailgunAnalyticsSync(BaseSyncScript):
     plugin_id = PLUGIN_SLUG
 
-    def run(self, since: str | None = None) -> dict[str, Any]:
-        # Read non-secret config + secret credential. Both go through
-        # the SDK; never read os.environ or .env directly.
-        api_key = get_credential(PLUGIN_SLUG, "api_key") or ""
-        base_url = get_connection_field(PLUGIN_SLUG, "base_url") or DEFAULT_BASE_URL
+    def run(self, since: Any = None) -> dict[str, Any]:
+        config = store.load_config()
+        today = dt.datetime.now(dt.timezone.utc).date()
+        totals = {"daily": 0, "breakdown": 0, "suppressions": 0}
+        failed: dict[str, str] = {}
+        with config.client() as client:
+            found = store.discover_domains(client)
+            domains = store.enabled_domains()
+            log_event("info", "Mailgun sync starting",
+                      detail={"domains": len(domains), "in_account": found["total"], "region": client.region})
+            breakdown_state = store.get_state("breakdowns")
+            for i, domain in enumerate(domains):
+                if check_cancelled():
+                    return self._finish(totals, failed, domains, cancelled=True)
+                heartbeat(progress={"phase": "metrics", "domain": domain, "domains_done": i, "domains_total": len(domains)})
+                try:
+                    self._sync_domain(client, config, domain, today, totals, breakdown_state)
+                    store.set_state(f"domain:{domain}", {"status": "success", "at": dt.datetime.now(dt.timezone.utc).isoformat()})
+                except MailgunError as exc:
+                    if "HTTP 401" in str(exc):
+                        raise
+                    failed[domain] = str(exc)
+                    store.set_state(f"domain:{domain}", {"status": "error", "error": str(exc)[:500],
+                                                         "at": dt.datetime.now(dt.timezone.utc).isoformat()})
+                    log_event("error", f"Mailgun sync failed for {domain}", detail={"error": str(exc)[:500]})
+            store.set_state("breakdowns", breakdown_state)
+            requests = client.requests
+        if domains and len(failed) == len(domains):
+            raise RuntimeError("Every domain failed. First error: " + next(iter(failed.values())))
+        return self._finish(totals, failed, domains, requests=requests)
 
-        if not api_key:
-            raise RuntimeError(
-                "api_key credential not configured. Have the operator save "
-                "credentials on the Settings tab first."
-            )
+    def _sync_domain(self, client: MailgunClient, config: store.Config, domain: str, today: dt.date,
+                     totals: dict[str, int], breakdown_state: dict[str, Any]) -> None:
+        start, end = window(today, store.latest_day(domain), config.backfill_days, config.lookback_days)
+        for a, b in chunks(start, end):
+            core_rows = client.metrics(domain, a, b, list(CORE_METRICS))
+            try:
+                extra_rows = client.metrics(domain, a, b, list(EXTRA_METRICS))
+            except MailgunRefused as exc:
+                # The bounce split is a bonus; the headline counts still go in.
+                extra_rows = []
+                breakdown_state["extra_metrics"] = {"offered": False, "message": str(exc)[:300]}
+            extra_by_day = {r["date"]: {col: r["metrics"].get(name) for name, col in EXTRA_METRICS.items()}
+                            for r in extra_rows}
+            totals["daily"] += store.upsert_daily(domain, (
+                {"date": r["date"], "core": core_of(r["metrics"]), "extra": extra_by_day.get(r["date"])}
+                for r in core_rows if a <= r["date"] <= b))
+            for dim in store.BREAKDOWNS:
+                if check_cancelled():
+                    return
+                try:
+                    rows = client.metrics(domain, a, b, list(CORE_METRICS), dimension=dim)
+                except MailgunRefused as exc:
+                    breakdown_state[dim] = {"offered": False, "message": str(exc)[:300]}
+                    continue
+                breakdown_state[dim] = {"offered": True}
+                totals["breakdown"] += store.replace_breakdown(domain, dim, a, b, (
+                    {"date": r["date"], "value": r["value"], "core": core_of(r["metrics"])} for r in rows))
+            heartbeat(progress={"phase": "metrics", "domain": domain, "through": b.isoformat()})
+        if config.suppressions:
+            for api_kind, kind in store.KINDS.items():
+                if check_cancelled():
+                    return
+                heartbeat(progress={"phase": "suppressions", "domain": domain, "list": kind})
+                # Read the whole list before touching the table: a list cut
+                # short by an error must not delete the addresses not reached.
+                items = list(client.suppressions(domain, api_kind))
+                totals["suppressions"] += store.replace_suppressions(domain, kind, items)
 
-        self._log("info", f"Sync starting against {base_url}")
-
-        # 1. Fetch
-        items = self._fetch_items(base_url, api_key, since=since)
-        # heartbeat() and check_cancelled() are MODULE-LEVEL functions in
-        # nousviz_sdk.jobs — NOT methods on BaseSyncScript. See docs/sdk-surface.md.
-        heartbeat(progress={"phase": "fetched", "rows_seen": len(items)})
-
-        # 2. Upsert in batches; check for cancellation between batches.
-        rows_written = 0
-        for batch in self._batches(items, size=100):
-            if check_cancelled():
-                self._log("warning", "Sync cancelled by operator")
-                return {"rows_synced": rows_written, "cancelled": True}
-
-            self._upsert_batch(batch)
-            rows_written += len(batch)
-            heartbeat(progress={
-                "phase": "writing",
-                "rows_written": rows_written,
-                "rows_seen": len(items),
-            })
-
-        # 3. Update the sync-state checkpoint.
-        self._update_checkpoint(rows_written)
-
-        self._log("info", f"Sync complete: {rows_written} items")
-        return {"rows_synced": rows_written}
-
-    # ── Fetch ────────────────────────────────────────────────────────────
-
-    def _fetch_items(
-        self, base_url: str, api_key: str, since: str | None
-    ) -> list[dict[str, Any]]:
-        """Replace this with your real fetch.
-
-        For the skeleton, return a small fixture so the dashboard has
-        data on first run. In a real plugin, do something like:
-
-            import requests
-            r = requests.get(
-                f"{base_url}/items",
-                headers={"Authorization": f"Bearer {api_key}"},
-                params={"since": since} if since else {},
-                timeout=30,
-            )
-            r.raise_for_status()
-            return r.json()["items"]
-        """
-        return [
-            {"external_id": "alpha-1", "name": "Alpha", "category": "type-a", "score": 87.5, "is_active": True},
-            {"external_id": "alpha-2", "name": "Alpha 2", "category": "type-a", "score": 91.2, "is_active": True},
-            {"external_id": "beta-1",  "name": "Beta",  "category": "type-b", "score": 72.0, "is_active": True},
-            {"external_id": "beta-2",  "name": "Beta 2","category": "type-b", "score": 65.8, "is_active": False},
-            {"external_id": "gamma-1", "name": "Gamma", "category": "type-c", "score": 55.1, "is_active": True},
-        ]
-
-    # ── Database ─────────────────────────────────────────────────────────
-
-    def _upsert_batch(self, batch: list[dict[str, Any]]) -> None:
-        """Idempotent UPSERT — safe to retry."""
-        with get_pg_conn() as conn:
-            cur = conn.cursor()
-            for item in batch:
-                cur.execute(
-                    """
-                    INSERT INTO mail_items (
-                        external_id, name, category, score, is_active,
-                        raw_data, synced_at, updated_at
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s::jsonb, now(), now())
-                    ON CONFLICT (external_id) DO UPDATE SET
-                        name      = EXCLUDED.name,
-                        category  = EXCLUDED.category,
-                        score     = EXCLUDED.score,
-                        is_active = EXCLUDED.is_active,
-                        raw_data  = EXCLUDED.raw_data,
-                        synced_at = EXCLUDED.synced_at,
-                        updated_at = EXCLUDED.updated_at
-                    """,
-                    (
-                        item["external_id"],
-                        item["name"],
-                        item.get("category"),
-                        item.get("score"),
-                        item.get("is_active", True),
-                        "{}",
-                    ),
-                )
-            conn.commit()
-
-    def _update_checkpoint(self, rows_written: int) -> None:
-        with get_pg_conn() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO mail_sync_state (key, value, updated_at)
-                VALUES ('last_sync', %s::jsonb, now())
-                ON CONFLICT (key) DO UPDATE SET
-                    value = EXCLUDED.value,
-                    updated_at = EXCLUDED.updated_at
-                """,
-                ('{"rows_written": %d}' % rows_written,),
-            )
-            conn.commit()
-
-    # ── Helpers ──────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _batches(rows: list, size: int):
-        for i in range(0, len(rows), size):
-            yield rows[i : i + size]
-
-    def _log(self, level: str, message: str, detail: dict | None = None) -> None:
-        """Forward to nousviz_sdk.log_event for structured /system/logs entries."""
-        log_event(level, message, detail=detail)
+    def _finish(self, totals: dict[str, int], failed: dict[str, str], domains: list[str], **more: Any) -> dict[str, Any]:
+        rows = sum(totals.values())
+        details = {"rows": totals, "domains": len(domains), "failed": failed, **more}
+        store.set_state("last_run", {"at": dt.datetime.now(dt.timezone.utc).isoformat(), **details})
+        self.log_sync_result(rows_synced=rows, rows_failed=len(failed), details=details)
+        log_event("warning" if failed else "info", "Mailgun sync finished", detail=details)
+        return {"rows_synced": rows, **details}
 
 
 if __name__ == "__main__":
-    ExamplePluginSync().main()
+    MailgunAnalyticsSync().main()

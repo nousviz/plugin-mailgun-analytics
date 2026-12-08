@@ -1,172 +1,238 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # plugin.yaml — mailgun-analytics
 #
-# This is the manifest the NousViz install handler reads. Every field is
-# documented inline. Keep this file at the plugin root.
-#
-# When you scaffold a new plugin via `scripts/new-plugin.sh`, every
-# `mailgun-analytics` / `mailgun_analytics` / `Example` here is rewritten to
-# your slug. Don't manually edit before running the script.
-#
-# Reference: docs/02-plugin-contract.md
+# Mailgun sending figures and suppression lists in NousViz's Postgres.
+# Reference: nousviz-plugin-authoring docs/02-plugin-contract.md
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Identity ────────────────────────────────────────────────────────────────────
-# `name` is the slug. Must match the repo name (minus a leading `plugin-`
-# if present). Lowercase, hyphens, no spaces. Used as URL prefix.
 name: mailgun-analytics
 display_name: Mailgun Analytics
 version: 0.1.0
 description: >
-  A minimal NousViz plugin scaffold demonstrating manifest, migrations,
-  sync, hooks, dashboards, and a custom widget. Replace this with what
-  your plugin actually does.
+  Mailgun sending figures in NousViz: accepted, delivered, opened, clicked,
+  failed, complained and unsubscribed per day for every sending domain, split
+  by tag, recipient provider and country, with the bounce, complaint and
+  unsubscribe lists. One API key; syncs every 6 hours.
 
 license: MIT
-icon: package                      # Lucide icon name. See lucide.dev/icons.
-# Allowed categories: analytics, content, monitoring, integration,
-# productivity, compliance, premium, community. See docs/02-plugin-contract.md.
-category: integration
-tags: [example, scaffold]
-# Allowed visibility values: public, public_premium, fully_private.
-# Use fully_private for first-party/internal plugins (install via direct URL only).
+icon: mail
+category: analytics
+tags: [email, mailgun, deliverability, analytics]
 visibility: fully_private
 
 publisher:
-  slug: your-org
-  # `name` is shown to operators on the /plugins installed-list and on the
-  # marketplace card (NousViz core v0.9.5.8 / B185). Set it to your real
-  # org or display name; placeholders like "Your Org" or "TBD" leak into
-  # the operator UI.
-  name: Your Org
-  # contact_email is optional — uncomment and set before tagging your release.
-  # contact_email: ops@your-org.example
+  slug: statsdrone
+  name: StatsDrone
 
-repository: git@github.com:your-org/plugin-mailgun-analytics.git
+repository: https://github.com/nousviz/plugin-mailgun-analytics.git
 
-
-# Long description (Markdown) ─────────────────────────────────────────────────
-# Shown on the plugin page's About tab. Keep concise.
 
 long_description: |
   ## What this plugin does
 
-  Replace this paragraph with what your plugin actually does. Pull
-  data from where, render what, on what schedule.
+  Reads your [Mailgun](https://www.mailgun.com/) account every 6 hours and
+  keeps what it finds in NousViz, so every sending domain is on one page,
+  history outlives Mailgun's one-year limit, and agents can read it.
 
-  ## Setup
+  | Table | One row per |
+  |---|---|
+  | `mg_domains` | sending domain |
+  | `mg_daily` | domain × day |
+  | `mg_breakdown_daily` | domain × day × tag, recipient provider or country |
+  | `mg_suppressions` | domain × list (bounce, complaint, unsubscribe) × address |
 
-  1. Install via the marketplace (private SSH URL).
-  2. In Settings, configure connection.
-  3. Click "Test connection" to verify.
-  4. Click "Run sync" to populate the table.
+  It only reads. It never sends mail and never changes a suppression list.
 
+  ## Connect your account
 
-# Infrastructure requirements ─────────────────────────────────────────────────
+  1. In Mailgun, open **Account settings → API keys** and create (or copy)
+     an account API key. A domain's *sending key* cannot read figures.
+  2. In NousViz, open this plugin's **Settings** tab, paste the key, pick the
+     **Region** your sending domains are in (US unless you chose EU when you
+     created them) and save.
+  3. Click **Test connection**. It says how many sending domains it found.
+  4. Click **Run sync**. The first run fetches 90 days of daily figures per
+     domain (change *Backfill days* for up to a year).
+
+  ## Notes
+
+  - Days are UTC, as Mailgun reports them. Opens, clicks and complaints keep
+    arriving after a send, so each sync fetches the last 7 days again.
+  - The suppression lists hold your recipients' email addresses. Anyone who
+    can log in to this NousViz can see them. Switch *Suppression lists* off
+    in Settings if that is not wanted; the daily figures do not need them.
+  - Individual message logs are not fetched.
+
 
 requires:
   postgres: true
   postgres_version: "14"
 
 
-# Connections ─────────────────────────────────────────────────────────────────
-# Credentials and non-secret config the operator fills in. Secret fields
-# (password, file with secret:true) go to the encrypted `credentials` table;
-# non-secret fields go to `plugin_settings`.
-#
-# Reference: docs/02-plugin-contract.md "Connections"
+# The key is `type: password`, so it goes to the encrypted credentials table
+# and is never written to .env or shown in Settings (docs/09-security.md).
 
 connections:
-  - name: example_api
+  - name: mailgun
     type: api_key
     required: true
-    env_prefix: EXAMPLE_                # Legacy compat; can ignore on new plugins
-    label: Example API
+    label: Mailgun account
     description: >
-      Replace this with what your external API needs.
+      One account API key from Mailgun → Account settings → API keys. The
+      plugin only reads.
     fields:
       - name: api_key
-        label: API Key
-        type: password                  # secret — goes to credentials table
+        label: API key
+        type: password
         required: true
-        description: API key from your external service.
+        description: >
+          An account API key. A domain sending key will be rejected: it can
+          only send.
 
-      - name: base_url
-        label: Base URL
-        type: url                       # non-secret — plugin_settings
+      - name: region
+        label: Region
+        type: select
         required: false
-        scheme: https
-        default: https://api.example.com
-        description: Override only for non-production endpoints.
+        default: us
+        options:
+          - { label: "US (api.mailgun.net)", value: "us" }
+          - { label: "EU (api.eu.mailgun.net)", value: "eu" }
+        description: >
+          Where your sending domains live. Mailgun keeps figures per region,
+          so the wrong one shows no domains.
 
+      - name: backfill_days
+        label: Backfill days
+        type: number
+        required: false
+        default: 90
+        description: >
+          How many days of history the first sync fetches for a domain (1 to
+          365; Mailgun keeps daily figures for a year).
 
-# Databases ───────────────────────────────────────────────────────────────────
-# Tables this plugin owns. Listed here so core can grant SELECT to the
-# nousviz_plugin role at install time. The `table_prefix` is convention:
-# all your tables start with this prefix to avoid collisions with sibling
-# plugins.
+      - name: lookback_days
+        label: Re-fetch days
+        type: number
+        required: false
+        default: 7
+        description: >
+          How many recent days each sync fetches again, because opens, clicks
+          and complaints arrive after the send (1 to 60).
+
+      - name: sync_suppressions
+        label: Suppression lists
+        type: select
+        required: false
+        default: "yes"
+        options:
+          - { label: "Yes: keep the bounce, complaint and unsubscribe lists", value: "yes" }
+          - { label: "No: daily figures only (no email addresses stored)", value: "no" }
+        description: >
+          The lists hold recipients' email addresses. Switching this off stops
+          fetching them; addresses already stored stay until you uninstall
+          with Remove data.
+
 
 databases:
   postgres:
-    table_prefix: mail_                   # adjust per-plugin; keep short
+    table_prefix: mg_
     tables:
-      - mail_items
-      - mail_sync_state
+      - mg_domains
+      - mg_daily
+      - mg_breakdown_daily
+      - mg_suppressions
+      - mg_sync_state
 
 
-# Navigation ──────────────────────────────────────────────────────────────────
-# How the plugin appears in the sidebar. Single entry = collapses to one
-# sidebar link. Multiple entries = expandable group. The path matches
-# /plugin/<slug> by default; if you have multiple dashboards, use multiple
-# entries with /plugin/<slug>/<dashboard-name> hrefs.
+# Table-level meaning for the catalog and for agents. Column-level meaning is
+# in semantics.yaml; keep the two consistent.
+
+datasets:
+  - name: mg_domains
+    label: Sending domains
+    semantic_type: dimension
+    description: >-
+      One row per Mailgun sending domain the key can read: its Mailgun state,
+      whether it is a sandbox domain, and the operator's enabled switch. Join
+      every other table to it on domain and filter enabled.
+
+  - name: mg_daily
+    label: Daily sending figures
+    semantic_type: fact
+    description: |-
+      Mailgun's counts for one sending domain on one UTC day: accepted,
+      delivered, opened, clicked, unsubscribed, complained, failed.
+
+      Grain: domain × day. SUM the counts freely across days and domains.
+      Rates are not stored: compute them as a ratio of sums (delivered /
+      accepted; unique_opened / delivered; unique_clicked / delivered).
+      The last 7 days still change as opens and clicks arrive. Join
+      mg_domains on domain and filter enabled.
+
+  - name: mg_breakdown_daily
+    label: Daily figures by tag, provider or country
+    semantic_type: fact
+    description: |-
+      The same counts as mg_daily, split by one dimension at a time.
+
+      Grain: domain × day × dimension × value. ALWAYS filter to one
+      dimension ('tag', 'recipient_provider' or 'country') before summing:
+      adding two dimensions together counts every message twice. Within a
+      dimension the rows need not add up to mg_daily (a message can carry
+      several tags or none; country is known only for opens and clicks).
+      Join mg_domains on domain and filter enabled.
+
+  - name: mg_suppressions
+    label: Suppression lists
+    semantic_type: fact
+    description: |-
+      Addresses Mailgun will not deliver to for a domain, as the lists
+      stood at the last sync: bounces (with the SMTP code and error),
+      complaints and unsubscribes. Holds recipients' email addresses.
+
+      Grain: domain × kind × address. A count of rows is the size of a list
+      now, not the number of events in a period; suppressed_at says when the
+      address was added. An address removed at Mailgun disappears here.
+
+  - name: mg_sync_state
+    label: Sync state
+    semantic_type: internal
+    description: >-
+      Per-domain sync results and which breakdowns Mailgun offers (key →
+      JSONB). Plugin internals, not for analysis.
+
 
 navigation:
-  - label: Example
+  - label: Mailgun Analytics
     path: /plugin/mailgun-analytics
-    icon: Package
+    icon: Mail
 
-
-# Dashboards ──────────────────────────────────────────────────────────────────
-# Tab definitions. Each dashboard becomes a tab on the plugin page.
-# `name` is the URL slug after /plugin/<slug>/; `file` is relative to plugin root.
 
 dashboards:
   - name: overview
     label: Overview
     file: dashboards/overview.yaml
+  - name: suppressions
+    label: Suppressions
+    file: dashboards/suppressions.yaml
+  - name: domains
+    label: Domains
+    file: dashboards/domains.yaml
 
-
-# Sync ────────────────────────────────────────────────────────────────────────
-# Periodic data import. See docs/06-sync-and-jobs.md.
-# `execution_mode: async` is right for almost every real plugin — runs
-# in the jobs-worker, no 10-minute HTTP cap, cancellable.
 
 sync:
   script: src/mailgun_analytics_sync.py
-  schedule: "0 */6 * * *"               # every 6 hours; cron 5-field
+  schedule: "20 */6 * * *"
   supports_incremental: false
   execution_mode: async
   concurrency_policy: skip_if_running
-  timeout_seconds: 1800
+  timeout_seconds: 3600
 
-
-# Lifecycle hooks ─────────────────────────────────────────────────────────────
-# Python callbacks fired on plugin events. See docs/06-sync-and-jobs.md
-# "Lifecycle hooks". Each value is `<module-path>:<function-name>` relative
-# to the plugin root.
 
 hooks:
   on_credentials_saved:   hooks.lifecycle:on_credentials_saved
   on_first_run_success:   hooks.lifecycle:on_first_run_success
 
-
-# Declarative actions ─────────────────────────────────────────────────────────
-# Buttons that appear in standard slots on the plugin page. Each fires a
-# route in api/routes.py. The route returns a `{toast, level, navigate?}`
-# dict and core renders it.
-#
-# Available slots: settings_tab_footer | plugin_page_header
-# Predicates for `disabled_when` / `visible_when`: see plugin_predicates.py
 
 actions:
   - id: test_connection
@@ -183,40 +249,37 @@ actions:
     style: primary
     icon: download
     endpoint: POST /api/plugins/mailgun-analytics/sync-now
-    confirm: "Trigger a full sync now?"
+    confirm: >
+      Run a sync now? The first run fetches the backfill for every domain and
+      can take a few minutes.
     disabled_when: sync_in_progress
 
-
-# Setup checklist ─────────────────────────────────────────────────────────────
-# Onboarding ladder shown on the plugin page until all items are done.
-# Each item's `done_if` is a predicate name; predicate definitions in
-# plugin_predicates.py.
 
 setup_checklist:
   show_until: all_done
   items:
     - id: save_credentials
-      label: Configure connection
+      label: Paste your Mailgun account API key below and pick the region
       done_if: credentials_saved
     - id: test_connection
-      label: Verify connection — click "Test connection"
+      label: Click "Test connection" to see how many sending domains it finds
       done_if: last_test_success
     - id: first_sync
-      label: Run the first sync
+      label: Click "Run sync" for the first sync
       done_if: first_sync_success
     - id: schedule_live
-      label: Confirm automatic sync is scheduled
+      label: Confirm the 6-hourly sync is scheduled
       done_if: schedule_active
 
 
-# Frontend components (B151, NousViz core v0.9.4+) ───────────────────────────
-# Plugin-shipped React widgets. Each `path` is relative to plugin root and
-# must end .js. Build via `cd widget && ./build.sh` — output is committed
-# to widget/dist/ so the install handler can serve it.
-#
-# Reference: docs/05-widgets-custom-react.md
-
+# dist/*.js is committed: installs are a git clone and core serves the bundle.
 frontend:
+  trusted: false
+  needs_consent: true
   components:
-    - name: MailgunAnalyticsKpiCard
-      path: widget/dist/MailgunAnalyticsKpiCard.js
+    - name: MailgunOverview
+      path: widget/dist/MailgunOverview.js
+    - name: MailgunSuppressions
+      path: widget/dist/MailgunSuppressions.js
+    - name: MailgunDomains
+      path: widget/dist/MailgunDomains.js

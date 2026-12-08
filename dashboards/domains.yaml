@@ -1,0 +1,11 @@
+# dashboards/domains.yaml — which sending domains sync.
+
+title: Mailgun Domains
+db_engine: postgres
+refresh_seconds: 300
+
+panels:
+  - id: domains
+    type: custom
+    component: MailgunDomains
+    config: {}
